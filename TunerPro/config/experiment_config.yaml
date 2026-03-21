@@ -1,0 +1,57 @@
+vehicle:
+  name: "2009 Mini Cooper Clubman JCW"
+  engine: "N14 Turbocharged"
+  ecu: "Bosch MEV17.2"
+  tank_size_gallons: 13.2
+
+experiment:
+  phases: ["A1", "B1", "A2", "B2", "A3"]
+  runs_per_phase: 8
+  stability_window: 3  # consecutive runs within tolerance before phase transition
+  stability_tolerance: 0.02  # ±2%
+
+route:
+  target_distance_miles: 25
+  min_speed_kph: 10  # filter out idle/parking
+
+mpg_calculation:
+  method: "maf"  # or "fuel_level_delta"
+  stoichiometric_afr: 14.7
+  gasoline_density_g_per_gallon: 2797  # grams per gallon
+  # MPG = (SPEED_KPH * 0.621371) * 7.718 / MAF_gps
+  # More accurate: fuel_gps = MAF_gps / (AFR * Lambda)
+  use_lambda_correction: true  # use COMMANDED_EQUIV_RATIO if available
+
+optimizer:
+  n_initial_samples: 4  # Sobol space-filling before GP fitting
+  acquisition_function: "expected_improvement"
+  exploration_weight: 0.1  # xi for EI
+  max_iterations: 20
+  constraint_confidence: 0.95  # reject if P(violation) > 5%
+  noise_sigma: 0.5  # expected MPG measurement noise (std dev)
+
+logging:
+  level: "INFO"
+  log_dir: "experiments/logs"
+  save_plots: true
+  plot_format: "png"  # png or pdf
+
+data:
+  csv_columns:
+    - RUN_ID
+    - TIME_ISO
+    - RPM
+    - SPEED_KPH
+    - LOAD_PCT
+    - THROTTLE_PCT
+    - STFT1_PCT
+    - LTFT1_PCT
+    - MAF_gps
+  optional_columns:
+    - COOLANT_TEMP_C
+    - INTAKE_TEMP_C
+    - TIMING_ADVANCE
+    - COMMANDED_EQUIV_RATIO
+    - CATALYST_TEMP_C
+    - FUEL_LEVEL_PCT
+    - BAROMETRIC_PRESSURE

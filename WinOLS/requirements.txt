@@ -1,0 +1,37 @@
+# ============================================================
+# ECU BO Optimizer — Python Dependencies
+# ============================================================
+# Python >= 3.9 required (3.10+ recommended)
+#
+# Install:
+#   pip install -r requirements.txt
+#
+# For development (includes testing):
+#   pip install -r requirements.txt -r requirements-dev.txt
+# ============================================================
+
+# ---- Core scientific stack ----
+numpy>=1.24.0
+pandas>=2.0.0
+scipy>=1.10.0
+
+# ---- Bayesian Optimization ----
+# ax-platform wraps BoTorch and provides AxClient for sequential experiments.
+# This installs BoTorch + PyTorch as transitive dependencies.
+# Warning: ax-platform is a large install (~1-2 GB for PyTorch).
+ax-platform>=0.3.7
+
+# ---- Config / serialization ----
+PyYAML>=6.0
+click>=8.1.0
+
+# ---- Visualization ----
+matplotlib>=3.7.0
+# Optional: plotly for interactive dashboards
+# plotly>=5.0.0
+
+# ---- Excel export ----
+openpyxl>=3.1.0
+
+# ---- Utilities ----
+python-dateutil>=2.8.0

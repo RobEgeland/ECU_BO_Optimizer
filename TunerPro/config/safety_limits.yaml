@@ -1,0 +1,65 @@
+# ============================================================
+# SAFETY LIMITS — ECU BO Optimizer
+# 2009 Mini Cooper Clubman JCW (N14 / Bosch MEV17.2)
+# ============================================================
+# IMPORTANT: These limits are conservative by design.
+# Exceeding hard limits triggers immediate experiment halt.
+# Any modification requires explicit justification and review.
+# ============================================================
+
+# Hard limits — any single violation = abort run, halt experiment
+hard_limits:
+  coolant_temp_f_max: 230        # N14 thermostat opens at 195°F; 230°F = danger zone
+  catalyst_temp_f_max: 1600      # Cat damage threshold
+  knock_proxy_max_per_run: 0     # Zero tolerance for knock events
+  long_fuel_trim_pct_abs_max: 15 # LTFT >±15% = fuel system issue or O2 fault
+  lambda_min: 0.95               # Rich limit — lambda <0.95 = excessive enrichment
+  lambda_max: 1.05               # Lean limit for N14 under load (conservative)
+  timing_advance_max_deg: 35     # MBT never exceeds 35° BTDC on N14
+  boost_psi_max: 18.0            # JCW stock max ~17 PSI; 18 = absolute ceiling
+
+# Soft limits — generate warning in report, do not abort
+soft_limits:
+  coolant_temp_f_warn: 220
+  catalyst_temp_f_warn: 1400
+  long_fuel_trim_pct_abs_warn: 10
+  knock_proxy_warn: 0            # Any knock = warning (even if under hard limit)
+  lambda_lean_warn: 1.02         # Slightly lean — monitor carefully
+
+# Rollback triggers — conditions requiring OEM ROM restore
+rollback:
+  coolant_temp_f: 225            # Sustained high coolant temp
+  coolant_temp_duration_s: 30    # Duration of sustained high coolant temp
+  timing_drop_threshold_deg: 3   # Timing retard per event (knock proxy)
+  timing_drops_max: 2            # Max knock proxy events before rollback
+  fuel_trim_abs_max: 12          # LTFT magnitude above this = rollback
+  drivability_score_min: 3       # Subjective score 1-10; below 3 = rollback
+  consecutive_fails: 2           # Consecutive safety-failed runs = halt experiment
+
+# Parameter bounds — must match optimizer.py calibration space
+parameter_bounds:
+  timing_offset_deg:
+    min: -3.0
+    max: 3.0
+    description: "Global timing offset applied to KFZWOP/KFZW maps"
+  fuel_scalar:
+    min: 0.95
+    max: 1.05
+    description: "Lambda target scalar (1.0 = OEM, >1.0 = leaner)"
+  throttle_response_pct:
+    min: -10.0
+    max: 10.0
+    description: "KFMIRL load request scaling at part-throttle"
+  boost_offset_psi:
+    min: -1.0
+    max: 0.0
+    description: "LDRXN boost limit reduction (negative = less boost)"
+
+# Validation rules for proposed calibrations (pre-flash checks)
+pre_flash_validation:
+  # Combinations that are never allowed
+  forbidden_combinations:
+    - condition: "timing_offset_deg > 2.0 AND fuel_scalar > 1.02"
+      reason: "Aggressive timing advance with lean mixture risks knock under load"
+    - condition: "boost_offset_psi > -0.5 AND timing_offset_deg > 2.5"
+      reason: "High boost + advanced timing combination exceeds safe envelope"

@@ -1,0 +1,525 @@
+# ECU BO Optimizer
+
+Bayesian Optimization system for ECU fuel economy calibration.
+
+**Vehicle**: 2009 Mini Cooper Clubman JCW (R55, N14 turbocharged, Bosch MEV17.2 ECU)  
+**Goal**: 10%+ fuel efficiency improvement through data-driven ECU calibration  
+**Method**: ABAB reversal experiment + Gaussian Process Bayesian Optimization with safety constraints
+
+---
+
+## Overview
+
+This system automates the search for fuel-efficient ECU calibrations on the Mini JCW, using:
+
+1. **OBD-II data logging** (Raspberry Pi 5 + Vgate vLinker FS, ~5 Hz) to measure real fuel economy
+2. **MAF-based MPG calculation** as the optimization objective
+3. **Bayesian Optimization** (Meta's Ax/BoTorch) to suggest calibrations based on prior observations
+4. **ABAB reversal design** (A=OEM baseline, B=BO calibration) to statistically validate improvements
+5. **Safety constraints** on coolant temp, knock proxy, fuel trims, and lambda
+
+### Architecture
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                  Laptop (Windows/Ubuntu)                │
+│                                                         │
+│  ┌──────────┐   ┌─────────────┐   ┌──────────────────┐ │
+│  │  ecu-bo  │   │  optimizer  │   │   experiment     │ │
+│  │   CLI    │──▶│  (Ax/BoTorch│──▶│   state machine  │ │
+│  │ (Click)  │   │  + GP model)│   │   (ABAB phases)  │ │
+│  └──────────┘   └─────────────┘   └──────────────────┘ │
+│       │               │                   │             │
+│       ▼               ▼                   ▼             │
+│  ┌──────────┐   ┌─────────────┐   ┌──────────────────┐ │
+│  │ ingest   │   │ calibration │   │    safety        │ │
+│  │  (CSV    │   │  report     │   │  validator       │ │
+│  │  parser) │   │  generator  │   │  (hard limits)   │ │
+│  └──────────┘   └─────────────┘   └──────────────────┘ │
+│       │               │                                 │
+│       ▼               ▼                                 │
+│  ┌──────────┐   ┌─────────────┐                        │
+│  │dashboard │   │ experiments/│                        │
+│  │ (plots)  │   │  *.json     │  ← persistent state    │
+│  └──────────┘   └─────────────┘                        │
+└─────────────────────────────────────────────────────────┘
+         │                    │
+         ▼                    ▼
+  Raspberry Pi 5         WinOLS / RGen2
+  (OBD logging)         (Manual ROM edit
+  → run_XXX.csv          + flash via OBD)
+```
+
+### Calibration Parameters (4D search space)
+
+| Parameter | Range | Maps Modified | Effect |
+|-----------|-------|---------------|--------|
+| `timing_offset_deg` | −3° to +3° | KFZWOP, KFZW | Advance/retard ignition across all RPM/load cells |
+| `fuel_scalar` | 0.95 to 1.05 | LAMFA | Lean/richen lambda target (1.0 = OEM) |
+| `throttle_response_pct` | −10% to +10% | KFMIRL | Part-throttle load request scaling |
+| `boost_offset_psi` | −1.0 to 0.0 PSI | LDRXN | Reduce max boost ceiling (economy mode) |
+
+### Safety Constraints
+
+All constraints are enforced both as pre-flash validation and as GP outcome constraints in the BO:
+
+| Metric | Warning | Hard Limit | Rollback |
+|--------|---------|------------|---------|
+| Max coolant temp | 220°F | 230°F | 225°F |
+| Max catalyst temp | 1400°F | 1600°F | — |
+| Knock proxy count | 0 | 0 | >2 |
+| \|Avg LTFT\| | 10% | 15% | 12% |
+| Avg lambda | — | [0.95, 1.05] | — |
+
+---
+
+## Quick Start
+
+### 1. Install
+
+```bash
+git clone https://github.com/your-repo/ecu-bo-optimizer
+cd ecu-bo-optimizer
+
+# Install core dependencies (without ax-platform for light testing)
+pip install -e .
+
+# Install with Bayesian optimization engine (large: ~1-2 GB for PyTorch)
+pip install -e ".[bo]"
+```
+
+**Windows note**: If ax-platform install fails on Windows, try:
+```bash
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pip install ax-platform
+```
+
+### 2. Initialize Experiment
+
+```bash
+# Run from the project root directory
+cd ecu-bo-optimizer
+
+ecu-bo init --name mini_jcw_economy_v1
+```
+
+This creates:
+- `experiments/experiment_state.json` — experiment state
+- `experiments/optimizer_state.json` — BO model state
+- `experiments/calibrations/` — calibration instruction files
+- `experiments/plots/` — visualization output
+
+### 3. Run A1 Baseline (OEM ROM)
+
+Flash the **stock OEM ROM** via RGen2 Quickflash, then drive your test route 3+ times:
+
+```bash
+# After each run, ingest the CSV from the Pi
+ecu-bo ingest /path/to/pi_logs/run_001.csv --phase A1
+ecu-bo ingest /path/to/pi_logs/run_002.csv --phase A1
+ecu-bo ingest /path/to/pi_logs/run_003.csv --phase A1
+
+# Check stability
+ecu-bo status
+```
+
+The system will show when A1 is stable (last 3 runs within ±2%).
+
+### 4. Get First B1 Calibration
+
+```bash
+ecu-bo suggest
+```
+
+Output example:
+```
+Suggested trial 0: CalibrationOffset(timing=+1.50°, fuel_scalar=1.020, throttle=+3.0%, boost=-0.40psi)
+
+Calibration instructions saved: experiments/calibrations/trial_0.md
+Calibration JSON saved:         experiments/calibrations/trial_0.json
+```
+
+### 5. Apply Calibration in WinOLS
+
+Open `experiments/calibrations/trial_0.md` — it contains step-by-step WinOLS instructions:
+
+```
+### 1. Ignition Timing — KFZWOP / KFZW
+Offset: +1.50 degrees
+Action: ADD 1.50° to ALL cells in both KFZWOP and KFZW.
+
+WinOLS steps:
+1. Open ROM in WinOLS
+2. Search for map name KFZWOP
+3. Select all cells (Ctrl+A)
+4. Edit → Modify → Add constant → enter +1.50
+...
+```
+
+Flash the modified .bin via RGen2, then drive and ingest:
+
+```bash
+ecu-bo ingest /path/to/pi_logs/run_b1_001.csv \
+  --phase B1 \
+  --calibration-file experiments/calibrations/trial_0.json
+
+# Report result to BO optimizer
+ecu-bo report run_b1_001 --trial-index 0
+```
+
+### 6. Continue BO Loop
+
+Repeat `suggest → apply → ingest → report` for 4–8 B1 runs. The GP model improves with each observation.
+
+```bash
+ecu-bo suggest          # Get next trial
+# ... drive and log ...
+ecu-bo ingest <csv> --phase B1 --calibration-file experiments/calibrations/trial_N.json
+ecu-bo report <run_id> --trial-index N
+```
+
+### 7. Transition Phases (ABAB)
+
+```bash
+ecu-bo status           # Check stability
+
+ecu-bo transition       # A1 → B1 (or B1 → A2, etc.)
+```
+
+**Phase sequence**: A1 (OEM) → B1 (BO) → A2 (OEM again) → B2 (BO again) → A3 (optional)
+
+The reversal design validates that MPG returns to baseline when OEM is flashed back (A2), confirming
+the effect is due to the calibration and not confounds (weather, traffic, etc.).
+
+### 8. Generate Report
+
+```bash
+ecu-bo dashboard        # Save plots to experiments/plots/
+ecu-bo export           # Export to Excel
+```
+
+---
+
+## Full CLI Reference
+
+```
+ecu-bo --help
+
+Commands:
+  init         Initialize a new experiment
+  ingest       Parse OBD CSV log and add run to experiment
+  suggest      Get next calibration from Bayesian optimizer
+  report       Report a run result to the optimizer
+  status       Show experiment status
+  transition   Advance to next experiment phase
+  safety-check Validate a CSV against safety limits (no state changes)
+  dashboard    Generate visualization plots
+  export       Export experiment data to Excel
+```
+
+### `ecu-bo init`
+
+```
+ecu-bo init [--name NAME] [--force]
+
+  --name TEXT    Experiment name (default: ecu_fuel_optimization)
+  --force        Overwrite existing experiment
+```
+
+### `ecu-bo ingest`
+
+```
+ecu-bo ingest CSV_PATH [OPTIONS]
+
+  CSV_PATH              Path to OBD log CSV from Raspberry Pi
+
+  --run-id TEXT         Run identifier (auto-derived if omitted)
+  --phase TEXT          Experiment phase: A1, B1, A2, B2 (default: current phase)
+  --calibration-file    Path to CalibrationOffset JSON (from ecu-bo suggest)
+  --no-safety-check     Skip safety validation
+  --min-speed FLOAT     Minimum speed KPH for idle filtering (default: 10.0)
+```
+
+### `ecu-bo suggest`
+
+```
+ecu-bo suggest [OPTIONS]
+
+  --output PATH         Save markdown calibration instructions to custom path
+  --json-output PATH    Save calibration JSON to custom path
+```
+
+### `ecu-bo report`
+
+```
+ecu-bo report RUN_ID --trial-index INTEGER
+
+  RUN_ID                Run ID (from ingest output)
+  --trial-index, -t     Ax trial index (from suggest output)
+```
+
+### `ecu-bo status`
+
+```
+ecu-bo status [--json]
+
+  --json    Output as JSON instead of formatted text
+```
+
+### `ecu-bo safety-check`
+
+```
+ecu-bo safety-check CSV_PATH [--phase PHASE]
+```
+
+### `ecu-bo dashboard`
+
+```
+ecu-bo dashboard [--output-dir DIR]
+```
+
+### `ecu-bo export`
+
+```
+ecu-bo export [--output PATH]
+```
+
+### `ecu-bo transition`
+
+```
+ecu-bo transition [--force]
+
+  --force    Override stability check and force phase transition
+```
+
+---
+
+## Configuration
+
+### `config/experiment_config.yaml`
+
+Key settings:
+
+```yaml
+experiment:
+  phases: ["A1", "B1", "A2", "B2", "A3"]
+  stability_window: 3        # runs needed within tolerance
+  stability_tolerance: 0.02  # ±2% MPG deviation
+
+mpg_calculation:
+  method: "maf"
+  stoichiometric_afr: 14.7
+  gasoline_density_g_per_gallon: 2797
+
+optimizer:
+  n_initial_samples: 4    # Sobol space-filling before GP fitting
+  max_iterations: 20
+```
+
+### `config/safety_limits.yaml`
+
+Hard limits, soft limits (warnings), and rollback triggers. See the file for full documentation.
+**Edit with care** — these are safety-critical values.
+
+---
+
+## Workflow Reference
+
+### Complete ABAB Experiment (32+ runs)
+
+```
+Phase A1 (OEM): 8 runs
+  ├── ecu-bo init
+  ├── Flash OEM ROM
+  ├── Drive + ingest × 8
+  └── ecu-bo transition (when stable)
+
+Phase B1 (BO): 8 runs
+  ├── ecu-bo suggest → WinOLS → flash
+  ├── Drive + ingest × 8
+  ├── ecu-bo report after each run
+  └── ecu-bo transition (when stable)
+
+Phase A2 (OEM): 8 runs
+  ├── Flash OEM ROM
+  ├── Drive + ingest × 8
+  └── ecu-bo transition (when stable)
+
+Phase B2 (BO best): 8 runs
+  ├── Flash best B1 calibration
+  ├── Drive + ingest × 8
+  └── ecu-bo transition (when stable)
+
+Analysis:
+  ├── ecu-bo dashboard
+  ├── ecu-bo export
+  └── Paired t-test: B1 vs A1, B2 vs A2
+```
+
+---
+
+## Technical Details
+
+### MPG Calculation
+
+Route-average MPG uses the total-distance / total-fuel method (more accurate than averaging instantaneous MPGs):
+
+```
+fuel_gps = MAF_gps / (AFR_stoich × Lambda)      # g/s fuel flow
+total_fuel_gal = Σ(fuel_gps × dt) / 2797        # grams → gallons
+total_dist_mi = Σ(speed_kph × 0.621371 × dt / 3600)
+route_mpg = total_dist_mi / total_fuel_gal
+```
+
+MAF-based MPG accuracy is ~80-90% vs direct fuel measurement.
+Validated against fuel-level drop when available.
+
+Reference: [HEMdata OBD fuel economy calculation](https://hemdata.com/products/dawn/enews/fuel-economy-obd/)
+
+### Knock Proxy
+
+No knock PID is available via generic OBD-II on the N14. The proxy uses timing retard:
+
+```python
+if TIMING_ADVANCE < rolling_mean(30s) - 2.0°:
+    knock_proxy_count += 1
+```
+
+When the ECU detects knock via its internal sensor, it retards timing — this is visible
+in the TIMING_ADVANCE PID. Zero tolerance enforced.
+
+Reference: [HP Academy OEM vs Bosch knock sensor](https://www.hpacademy.com/forum/boost-control/show/oem-vs-bosch-knock-sensor/)
+
+### Bayesian Optimization
+
+Uses Meta's [Ax platform](https://ax.dev/) on top of [BoTorch](https://botorch.org/):
+
+- **Initialization**: 4 Sobol quasi-random trials (space-filling)
+- **Model**: SingleTaskGP per metric, ModelListGP for combined constraints
+- **Acquisition**: qLogNEI with outcome constraints (reject points where P(violation) > 5%)
+- **Persistence**: Ax experiment JSON + local trial history JSON
+
+Reference: [Constrained BO for engine calibration (2025)](https://arxiv.org/pdf/2503.20493)
+
+### ABAB Reversal Design
+
+Statistical design from behavioral science / crossover trials:
+
+- A = OEM baseline, B = treatment (BO calibration)
+- ABAB structure validates: treatment works AND effect is reversible
+- Stability criterion (SAE J1321-inspired): 3 consecutive runs within ±2% MPG
+- Analysis: paired t-test on matched A/B run pairs (controlled for weather, route, conditions)
+
+Reference: [SAE J1321 Type II fuel consumption test](https://www.sae.org/standards/j1321-fuel-consumption-test-procedure-type-ii)
+
+---
+
+## Project Structure
+
+```
+ecu-bo-optimizer/
+├── README.md
+├── requirements.txt
+├── setup.py
+├── config/
+│   ├── experiment_config.yaml    # All experiment parameters
+│   └── safety_limits.yaml       # Safety thresholds (edit with care)
+├── src/
+│   ├── __init__.py
+│   ├── cli.py                    # Click CLI entry point
+│   ├── models.py                 # CalibrationOffset, RunResult, ExperimentState
+│   ├── data_ingestion.py         # OBD CSV parser → RunResult
+│   ├── mpg_calculator.py         # MAF-based MPG formula
+│   ├── optimizer.py              # Ax/BoTorch BO engine
+│   ├── calibration.py            # CalibrationSpace + WinOLS report generator
+│   ├── safety.py                 # SafetyValidator (pre-flash + post-run)
+│   ├── experiment.py             # ExperimentManager (ABAB state machine)
+│   └── dashboard.py              # Matplotlib visualization
+├── tests/
+│   ├── test_mpg_calculator.py
+│   ├── test_optimizer.py
+│   ├── test_safety.py
+│   └── test_data_ingestion.py
+├── data/
+│   ├── sample_run.csv            # 300-row synthetic OBD log
+│   └── generate_sample.py        # Script to regenerate sample data
+└── experiments/                  # Created by ecu-bo init
+    ├── experiment_state.json
+    ├── optimizer_state.json
+    ├── calibrations/
+    └── plots/
+```
+
+---
+
+## FAQ
+
+**Q: Can this run without ax-platform installed?**
+
+Yes. The optimizer falls back to Sobol random sampling when Ax is not available. This still works for exploration, but without the GP model you won't get intelligent adaptive suggestions. Install `ax-platform` for full BO capability.
+
+**Q: Do I need a GPU?**
+
+No. CPU-only PyTorch is fine for this 4D problem. GP fitting on 20-30 observations takes <1 second on CPU.
+
+**Q: How do I handle different weather conditions between runs?**
+
+Record ambient temperature via the INTAKE_TEMP_C PID (available in the Pi logger). The system stores this per-run. For analysis, you can co-vary weather conditions — this is one reason the ABAB design is recommended over simple before/after comparison.
+
+**Q: Why is LTFT ~9% on a stock Mini?**
+
+The N14 engine is factory-calibrated slightly lean from the factory. A LTFT of ~8-10% is normal for these engines. The safety warning threshold is set at 10% (above factory baseline) to catch deviations from a new baseline.
+
+**Q: What if a run fails safety checks?**
+
+The run is still stored in the experiment, but marked `safety_passed=False`. It is reported to Ax as an abandoned trial (so the GP learns to avoid unsafe regions). The calibration report and rollback instructions explain the next steps.
+
+**Q: Can this modify binary ROM files automatically?**
+
+**No** — and this is intentional for Phase 1 safety. The system generates human-readable WinOLS instructions. Binary modification is out-of-scope for Phase 1. Manual review by the user before every flash is required.
+
+**Q: How do I update safety limits?**
+
+Edit `config/safety_limits.yaml`. The file is heavily commented. Hard limits should only be relaxed with explicit engineering justification. When in doubt, keep the defaults.
+
+---
+
+## Troubleshooting
+
+**`ax-platform` install fails with CUDA errors**
+
+Use CPU-only PyTorch:
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install ax-platform
+```
+
+**`ecu-bo` command not found after install**
+
+Check that the package is installed:
+```bash
+pip install -e .
+which ecu-bo   # Linux/Mac
+where ecu-bo   # Windows
+```
+
+**CSV parse error: missing SPEED_KPH**
+
+Check that your Pi logger is writing the expected column headers. See `config/experiment_config.yaml` → `data.csv_columns` for the expected format.
+
+**Stability never reached**
+
+- Check for route consistency: same roads, similar traffic, similar time of day
+- Check tire pressure: low pressure = higher rolling resistance = lower MPG
+- Check fuel: consistent fuel grade (N14 prefers 93 octane)
+- Cold weather: fuel economy drops in cold conditions — consider filtering by ambient temp
+
+---
+
+## License
+
+MIT License. See LICENSE file.
+
+## Contributing
+
+This is a personal research project. Issues and PRs welcome.
