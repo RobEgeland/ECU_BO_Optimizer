@@ -7,6 +7,7 @@ Tests cover:
   - Persistence (save/load)
   - get_best_calibration from local history
   - Constraint metric formatting
+  - 8D region-aware parameter space
 
 Ax is mocked where needed to avoid expensive library import in fast test runs.
 """
@@ -21,7 +22,7 @@ from unittest.mock import MagicMock, patch
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from src.models import CalibrationOffset, RunResult
+from src.models import RegionCalibration, RunResult
 from src.optimizer import ECUBayesianOptimizer, PARAMETER_DEFINITIONS, OUTCOME_CONSTRAINTS
 
 
@@ -53,20 +54,40 @@ def make_run_result(mpg: float = 28.5, trial_index: int = 0, **overrides) -> Run
 
 class TestParameterDefinitions:
 
-    def test_four_parameters(self):
-        assert len(PARAMETER_DEFINITIONS) == 4
+    def test_eight_parameters(self):
+        assert len(PARAMETER_DEFINITIONS) == 8
 
-    def test_timing_bounds(self):
-        timing = next(p for p in PARAMETER_DEFINITIONS if p["name"] == "timing_offset_deg")
+    def test_timing_cruise_bounds(self):
+        timing = next(p for p in PARAMETER_DEFINITIONS if p["name"] == "timing_cruise_deg")
         assert timing["bounds"] == [-3.0, 3.0]
 
-    def test_fuel_scalar_bounds(self):
-        fuel = next(p for p in PARAMETER_DEFINITIONS if p["name"] == "fuel_scalar")
+    def test_timing_highload_bounds(self):
+        timing = next(p for p in PARAMETER_DEFINITIONS if p["name"] == "timing_highload_deg")
+        assert timing["bounds"] == [-1.0, 1.0]
+
+    def test_fuel_cruise_bounds(self):
+        fuel = next(p for p in PARAMETER_DEFINITIONS if p["name"] == "fuel_cruise_scalar")
         assert fuel["bounds"] == [0.95, 1.05]
 
-    def test_boost_bounds_economy_only(self):
-        boost = next(p for p in PARAMETER_DEFINITIONS if p["name"] == "boost_offset_psi")
+    def test_fuel_highload_bounds_tighter(self):
+        fuel = next(p for p in PARAMETER_DEFINITIONS if p["name"] == "fuel_highload_scalar")
+        assert fuel["bounds"] == [0.98, 1.02]
+
+    def test_throttle_cruise_bounds(self):
+        throttle = next(p for p in PARAMETER_DEFINITIONS if p["name"] == "throttle_cruise_pct")
+        assert throttle["bounds"] == [-10.0, 10.0]
+
+    def test_throttle_highload_bounds_tighter(self):
+        throttle = next(p for p in PARAMETER_DEFINITIONS if p["name"] == "throttle_highload_pct")
+        assert throttle["bounds"] == [-5.0, 5.0]
+
+    def test_boost_cruise_economy_only(self):
+        boost = next(p for p in PARAMETER_DEFINITIONS if p["name"] == "boost_cruise_psi")
         assert boost["bounds"][1] == 0.0  # Max must be 0.0 (economy mode)
+
+    def test_boost_highload_bounds_tighter(self):
+        boost = next(p for p in PARAMETER_DEFINITIONS if p["name"] == "boost_highload_psi")
+        assert boost["bounds"] == [-0.5, 0.0]
 
     def test_four_outcome_constraints(self):
         assert len(OUTCOME_CONSTRAINTS) >= 4
@@ -82,8 +103,8 @@ class TestParameterDefinitions:
 class TestFallbackMode:
     """Test behavior when ax-platform is not installed."""
 
-    def test_suggest_fallback_returns_valid_calibration(self):
-        """Without Ax, should still return a valid CalibrationOffset."""
+    def test_suggest_fallback_returns_valid_region_calibration(self):
+        """Without Ax, should still return a valid RegionCalibration."""
         opt = ECUBayesianOptimizer()
         # Force fallback mode
         opt._ax_client = None
@@ -91,11 +112,17 @@ class TestFallbackMode:
             trial_idx, cal = opt.suggest_next_calibration()
 
         assert isinstance(trial_idx, int)
-        assert isinstance(cal, CalibrationOffset)
-        assert -3.0 <= cal.timing_offset_deg <= 3.0
-        assert 0.95 <= cal.fuel_scalar <= 1.05
-        assert -10.0 <= cal.throttle_response_pct <= 10.0
-        assert -1.0 <= cal.boost_offset_psi <= 0.0
+        assert isinstance(cal, RegionCalibration)
+        # Cruise bounds
+        assert -3.0 <= cal.timing_cruise_deg <= 3.0
+        assert 0.95 <= cal.fuel_cruise_scalar <= 1.05
+        assert -10.0 <= cal.throttle_cruise_pct <= 10.0
+        assert -1.0 <= cal.boost_cruise_psi <= 0.0
+        # Highload bounds (tighter)
+        assert -1.0 <= cal.timing_highload_deg <= 1.0
+        assert 0.98 <= cal.fuel_highload_scalar <= 1.02
+        assert -5.0 <= cal.throttle_highload_pct <= 5.0
+        assert -0.5 <= cal.boost_highload_psi <= 0.0
 
     def test_report_stores_in_local_history(self):
         """Even without Ax, results should be stored in _trial_history."""
@@ -124,6 +151,7 @@ class TestFallbackMode:
 
         assert best is not None
         best_cal, best_metrics = best
+        assert isinstance(best_cal, RegionCalibration)
         assert best_metrics["route_avg_mpg"] == 31.5
 
     def test_failed_run_not_counted_as_best(self):
@@ -191,6 +219,25 @@ class TestMultipleTrials:
         assert "calibration" in entry
         assert "metrics" in entry
         assert "safety_passed" in entry
+
+    def test_trace_calibration_has_8_params(self):
+        """Verify that the trace calibration dict contains all 8 region params."""
+        opt = ECUBayesianOptimizer()
+        opt._ax_client = None
+        with patch("src.optimizer._AX_AVAILABLE", False):
+            t, c = opt.suggest_next_calibration()
+            opt.report_run_result(t, make_run_result(mpg=28.0))
+            trace = opt.get_optimization_trace()
+
+        cal_params = trace[0]["calibration"]
+        assert "timing_cruise_deg" in cal_params
+        assert "timing_highload_deg" in cal_params
+        assert "fuel_cruise_scalar" in cal_params
+        assert "fuel_highload_scalar" in cal_params
+        assert "throttle_cruise_pct" in cal_params
+        assert "throttle_highload_pct" in cal_params
+        assert "boost_cruise_psi" in cal_params
+        assert "boost_highload_psi" in cal_params
 
 
 # ---- Persistence --------------------------------------------------------

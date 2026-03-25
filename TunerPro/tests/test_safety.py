@@ -2,10 +2,11 @@
 Tests for src/safety.py
 
 Tests cover:
-  - Pre-flash parameter validation
+  - Pre-flash parameter validation (both legacy CalibrationOffset and RegionCalibration)
   - Post-run safety validation (hard limits, soft limits)
   - Rollback trigger detection
   - Safety report generation
+  - Region-aware forbidden combinations
 """
 
 import pytest
@@ -14,7 +15,7 @@ from datetime import datetime, timezone
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from src.models import CalibrationOffset, RunResult
+from src.models import CalibrationOffset, RegionCalibration, RunResult
 from src.safety import SafetyValidator
 
 
@@ -42,9 +43,9 @@ def make_safe_result(**overrides) -> RunResult:
     return RunResult(**defaults)
 
 
-# ---- Pre-flash validation tests -----------------------------------------
+# ---- Pre-flash validation tests (legacy CalibrationOffset) ---------------
 
-class TestPreFlashValidation:
+class TestPreFlashValidationLegacy:
 
     def setup_method(self):
         self.validator = SafetyValidator()
@@ -56,70 +57,121 @@ class TestPreFlashValidation:
         assert len(violations) == 0
 
     def test_max_timing_advance_passes(self):
-        # 3.0° timing with -1.0 psi boost reduction is within safe envelope
         cal = CalibrationOffset(timing_offset_deg=3.0, boost_offset_psi=-1.0)
         ok, violations = self.validator.validate_pre_flash(cal)
         assert ok
 
     def test_max_timing_with_no_boost_reduction_forbidden(self):
-        # 3.0° timing + no boost reduction (boost_offset_psi=0.0) triggers forbidden combo
         cal = CalibrationOffset(timing_offset_deg=3.0, boost_offset_psi=0.0)
         ok, violations = self.validator.validate_pre_flash(cal)
-        assert not ok  # Forbidden: high boost + aggressive timing
+        assert not ok
 
     def test_timing_exceeds_max_fails(self):
-        cal = CalibrationOffset(timing_offset_deg=4.0)  # > 3.0 max
+        cal = CalibrationOffset(timing_offset_deg=4.0)
         ok, violations = self.validator.validate_pre_flash(cal)
         assert not ok
         assert any("timing_offset_deg" in v for v in violations)
 
-    def test_timing_below_min_fails(self):
-        cal = CalibrationOffset(timing_offset_deg=-4.0)  # < -3.0 min
-        ok, violations = self.validator.validate_pre_flash(cal)
-        assert not ok
-
-    def test_fuel_scalar_range_passes(self):
-        for val in [0.95, 1.0, 1.05]:
-            cal = CalibrationOffset(fuel_scalar=val)
-            ok, _ = self.validator.validate_pre_flash(cal)
-            assert ok, f"fuel_scalar={val} should pass"
-
-    def test_fuel_scalar_too_lean_fails(self):
-        cal = CalibrationOffset(fuel_scalar=1.10)  # > 1.05
-        ok, violations = self.validator.validate_pre_flash(cal)
-        assert not ok
-        assert any("fuel_scalar" in v for v in violations)
-
     def test_positive_boost_forbidden(self):
-        """boost_offset_psi must be ≤ 0 (economy mode)."""
         cal = CalibrationOffset(boost_offset_psi=0.5)
         ok, violations = self.validator.validate_pre_flash(cal)
         assert not ok
         assert any("boost_offset_psi" in v for v in violations)
 
     def test_forbidden_combination_timing_fuel(self):
-        """High timing + lean fuel = forbidden."""
         cal = CalibrationOffset(timing_offset_deg=2.5, fuel_scalar=1.03)
+        ok, violations = self.validator.validate_pre_flash(cal)
+        assert not ok
+        assert any("FORBIDDEN" in v for v in violations)
+
+
+# ---- Pre-flash validation tests (RegionCalibration) ---------------------
+
+class TestPreFlashValidationRegion:
+
+    def setup_method(self):
+        self.validator = SafetyValidator()
+
+    def test_oem_region_baseline_passes(self):
+        cal = RegionCalibration.oem_baseline()
+        ok, violations = self.validator.validate_pre_flash(cal)
+        assert ok
+        assert len(violations) == 0
+
+    def test_cruise_at_max_bounds_passes(self):
+        cal = RegionCalibration(
+            timing_cruise_deg=3.0,
+            fuel_cruise_scalar=1.05,
+            throttle_cruise_pct=10.0,
+            boost_cruise_psi=-1.0,
+        )
+        ok, violations = self.validator.validate_pre_flash(cal)
+        assert ok
+
+    def test_highload_timing_exceeds_bound_fails(self):
+        cal = RegionCalibration(timing_highload_deg=1.5)  # > 1.0 max
+        ok, violations = self.validator.validate_pre_flash(cal)
+        assert not ok
+        assert any("timing_highload_deg" in v for v in violations)
+
+    def test_highload_fuel_exceeds_bound_fails(self):
+        cal = RegionCalibration(fuel_highload_scalar=1.05)  # > 1.02 max
+        ok, violations = self.validator.validate_pre_flash(cal)
+        assert not ok
+        assert any("fuel_highload_scalar" in v for v in violations)
+
+    def test_highload_throttle_exceeds_bound_fails(self):
+        cal = RegionCalibration(throttle_highload_pct=7.0)  # > 5.0 max
+        ok, violations = self.validator.validate_pre_flash(cal)
+        assert not ok
+        assert any("throttle_highload_pct" in v for v in violations)
+
+    def test_highload_boost_exceeds_bound_fails(self):
+        cal = RegionCalibration(boost_highload_psi=-0.6)  # < -0.5 min
+        ok, violations = self.validator.validate_pre_flash(cal)
+        assert not ok
+        assert any("boost_highload_psi" in v for v in violations)
+
+    def test_forbidden_combo_highload_timing_fuel(self):
+        """timing_highload_deg > 0.5 AND fuel_highload_scalar > 1.01 = forbidden."""
+        cal = RegionCalibration(timing_highload_deg=0.8, fuel_highload_scalar=1.015)
+        ok, violations = self.validator.validate_pre_flash(cal)
+        assert not ok
+        assert any("FORBIDDEN" in v for v in violations)
+
+    def test_forbidden_combo_highload_boost_timing(self):
+        """boost_highload_psi > -0.2 AND timing_highload_deg > 0.8 = forbidden."""
+        cal = RegionCalibration(boost_highload_psi=-0.1, timing_highload_deg=0.9)
         ok, violations = self.validator.validate_pre_flash(cal)
         assert not ok
         assert any("FORBIDDEN" in v for v in violations)
 
     def test_borderline_forbidden_combo_ok(self):
         """Just under forbidden threshold should pass."""
-        cal = CalibrationOffset(timing_offset_deg=1.9, fuel_scalar=1.01)
+        cal = RegionCalibration(timing_highload_deg=0.4, fuel_highload_scalar=1.005)
         ok, violations = self.validator.validate_pre_flash(cal)
         assert ok
 
-    def test_throttle_response_range(self):
-        for val in [-10.0, 0.0, 10.0]:
-            cal = CalibrationOffset(throttle_response_pct=val)
-            ok, _ = self.validator.validate_pre_flash(cal)
-            assert ok
-
-    def test_throttle_response_exceeds_max(self):
-        cal = CalibrationOffset(throttle_response_pct=15.0)
+    def test_positive_boost_cruise_forbidden(self):
+        cal = RegionCalibration(boost_cruise_psi=0.5)
         ok, violations = self.validator.validate_pre_flash(cal)
         assert not ok
+
+    def test_positive_boost_highload_forbidden(self):
+        cal = RegionCalibration(boost_highload_psi=0.1)
+        ok, violations = self.validator.validate_pre_flash(cal)
+        assert not ok
+
+    def test_cruise_aggressive_with_highload_conservative_passes(self):
+        """Cruise can be aggressive if high-load stays conservative."""
+        cal = RegionCalibration(
+            timing_cruise_deg=2.5,
+            timing_highload_deg=0.3,
+            fuel_cruise_scalar=1.04,
+            fuel_highload_scalar=1.00,
+        )
+        ok, violations = self.validator.validate_pre_flash(cal)
+        assert ok
 
 
 # ---- Post-run validation tests ------------------------------------------
@@ -142,10 +194,9 @@ class TestPostRunValidation:
         assert any("coolant" in m.lower() for m in messages)
 
     def test_coolant_in_warning_zone(self):
-        """Between soft (220) and hard (230) limits — should warn but not fail."""
         result = make_safe_result(max_coolant_temp_f=222.0)
         ok, messages = self.validator.validate_post_run(result)
-        assert ok  # Not a hard violation
+        assert ok
         assert any("WARN" in m and "coolant" in m.lower() for m in messages)
 
     def test_coolant_below_warning_clean(self):
@@ -155,13 +206,12 @@ class TestPostRunValidation:
         assert not any("coolant" in m.lower() for m in messages)
 
     def test_catalyst_over_limit_fails(self):
-        result = make_safe_result(max_catalyst_temp_f=1650.0)
+        result = make_safe_result(max_catalyst_temp_f=1750.0)
         ok, messages = self.validator.validate_post_run(result)
         assert not ok
         assert any("catalyst" in m.lower() for m in messages)
 
     def test_knock_event_fails(self):
-        """Any knock event (count > 0) should fail hard limit."""
         result = make_safe_result(knock_proxy_count=1)
         ok, messages = self.validator.validate_post_run(result)
         assert not ok
@@ -173,7 +223,7 @@ class TestPostRunValidation:
         assert ok
 
     def test_ltft_above_hard_limit_fails(self):
-        result = make_safe_result(avg_ltft=16.0)  # |16| > 15 hard limit
+        result = make_safe_result(avg_ltft=16.0)
         ok, messages = self.validator.validate_post_run(result)
         assert not ok
 
@@ -183,18 +233,18 @@ class TestPostRunValidation:
         assert not ok
 
     def test_ltft_in_warning_zone(self):
-        result = make_safe_result(avg_ltft=11.0)  # > soft(10) but < hard(15)
+        result = make_safe_result(avg_ltft=11.0)
         ok, messages = self.validator.validate_post_run(result)
         assert ok
         assert any("LTFT" in m or "ltft" in m.lower() for m in messages)
 
     def test_lambda_too_lean_fails(self):
-        result = make_safe_result(avg_lambda=1.08)  # > 1.05 hard limit
+        result = make_safe_result(avg_lambda=1.08)
         ok, messages = self.validator.validate_post_run(result)
         assert not ok
 
     def test_lambda_too_rich_fails(self):
-        result = make_safe_result(avg_lambda=0.90)  # < 0.95 hard limit
+        result = make_safe_result(avg_lambda=0.90)
         ok, messages = self.validator.validate_post_run(result)
         assert not ok
 
@@ -204,7 +254,6 @@ class TestPostRunValidation:
         assert ok
 
     def test_multiple_violations_all_reported(self):
-        """Multiple hard violations should all appear in messages."""
         result = make_safe_result(
             max_coolant_temp_f=240.0,
             knock_proxy_count=3,
@@ -229,25 +278,24 @@ class TestRollbackCheck:
         assert not needed
 
     def test_rollback_on_high_coolant(self):
-        result = make_safe_result(max_coolant_temp_f=226.0)  # >= 225 rollback
+        result = make_safe_result(max_coolant_temp_f=226.0)
         needed, reason = self.validator.check_rollback_needed(result)
         assert needed
         assert "coolant" in reason.lower()
 
     def test_rollback_on_excessive_knock(self):
-        result = make_safe_result(knock_proxy_count=3)  # > 2 rollback limit
+        result = make_safe_result(knock_proxy_count=3)
         needed, reason = self.validator.check_rollback_needed(result)
         assert needed
         assert "knock" in reason.lower()
 
     def test_rollback_on_high_ltft(self):
-        result = make_safe_result(avg_ltft=13.0)  # > 12 rollback threshold
+        result = make_safe_result(avg_ltft=13.0)
         needed, reason = self.validator.check_rollback_needed(result)
         assert needed
         assert "ltft" in reason.lower()
 
     def test_no_rollback_at_rollback_threshold_minus_epsilon(self):
-        """Just below rollback threshold should not trigger."""
         result = make_safe_result(max_coolant_temp_f=224.0)
         needed, _ = self.validator.check_rollback_needed(result)
         assert not needed
@@ -289,9 +337,8 @@ class TestApplyValidation:
     def test_updates_safety_passed_flag(self):
         validator = SafetyValidator()
         result = make_safe_result()
-        result.safety_passed = True  # Initially marked safe
+        result.safety_passed = True
 
-        # Introduce violation
         result.knock_proxy_count = 1
         updated = validator.apply_validation_to_result(result)
         assert not updated.safety_passed

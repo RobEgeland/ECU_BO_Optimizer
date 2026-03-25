@@ -23,7 +23,7 @@ mpg_calculation:
   use_lambda_correction: true  # use COMMANDED_EQUIV_RATIO if available
 
 optimizer:
-  n_initial_samples: 4  # Sobol space-filling before GP fitting
+  n_initial_samples: 6  # Sobol space-filling before GP fitting (8D needs more points)
   acquisition_function: "expected_improvement"
   exploration_weight: 0.1  # xi for EI
   max_iterations: 20

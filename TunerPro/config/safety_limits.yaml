@@ -36,30 +36,48 @@ rollback:
   drivability_score_min: 3       # Subjective score 1-10; below 3 = rollback
   consecutive_fails: 2           # Consecutive safety-failed runs = halt experiment
 
-# Parameter bounds — must match optimizer.py calibration space
+# Region-aware parameter bounds (8D) — must match optimizer.py calibration space
+# Cruise region:    RPM <= 3500 AND Load <= 60%
+# High-load region: RPM > 3500 OR Load > 60% (tighter bounds for safety)
 parameter_bounds:
-  timing_offset_deg:
+  timing_cruise_deg:
     min: -3.0
     max: 3.0
-    description: "Global timing offset applied to KFZWOP/KFZW maps"
-  fuel_scalar:
+    description: "Timing offset for cruise region (RPM<=3500, Load<=60%) — KFZWOP/KFZW"
+  timing_highload_deg:
+    min: -1.0
+    max: 1.0
+    description: "Timing offset for high-load region — TIGHTER for knock safety"
+  fuel_cruise_scalar:
     min: 0.95
     max: 1.05
-    description: "Lambda target scalar (1.0 = OEM, >1.0 = leaner)"
-  throttle_response_pct:
+    description: "Lambda target scalar for cruise region (1.0 = OEM)"
+  fuel_highload_scalar:
+    min: 0.98
+    max: 1.02
+    description: "Lambda target scalar for high-load region — TIGHTER to avoid lean at WOT"
+  throttle_cruise_pct:
     min: -10.0
     max: 10.0
-    description: "KFMIRL load request scaling at part-throttle"
-  boost_offset_psi:
+    description: "KFMIRL load request scaling for cruise region"
+  throttle_highload_pct:
+    min: -5.0
+    max: 5.0
+    description: "KFMIRL load request scaling for high-load region — TIGHTER"
+  boost_cruise_psi:
     min: -1.0
     max: 0.0
-    description: "LDRXN boost limit reduction (negative = less boost)"
+    description: "LDRXN boost limit reduction for cruise RPM range"
+  boost_highload_psi:
+    min: -0.5
+    max: 0.0
+    description: "LDRXN boost limit reduction for high RPM — TIGHTER"
 
 # Validation rules for proposed calibrations (pre-flash checks)
 pre_flash_validation:
-  # Combinations that are never allowed
+  # Combinations that are never allowed (high-load region)
   forbidden_combinations:
-    - condition: "timing_offset_deg > 2.0 AND fuel_scalar > 1.02"
-      reason: "Aggressive timing advance with lean mixture risks knock under load"
-    - condition: "boost_offset_psi > -0.5 AND timing_offset_deg > 2.5"
-      reason: "High boost + advanced timing combination exceeds safe envelope"
+    - condition: "timing_highload_deg > 0.5 AND fuel_highload_scalar > 1.01"
+      reason: "Lean + advance at high load = knock risk"
+    - condition: "boost_highload_psi > -0.2 AND timing_highload_deg > 0.8"
+      reason: "High boost + advance at high load exceeds safe envelope"

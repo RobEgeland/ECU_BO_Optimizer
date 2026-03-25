@@ -291,7 +291,7 @@ def suggest(output: Optional[str], json_output: Optional[str]):
     mgr = _get_experiment_manager()
     opt = _get_optimizer()
 
-    click.echo("Asking Bayesian optimizer for next trial...")
+    click.echo("Asking Bayesian optimizer for next trial (8D region-aware)...")
     try:
         trial_idx, calibration = opt.suggest_next_calibration()
     except Exception as e:
@@ -304,13 +304,23 @@ def suggest(output: Optional[str], json_output: Optional[str]):
     click.echo("")
     click.echo(f"  Trial Index:     {trial_idx}")
     click.echo(f"  Calibration:     {calibration}")
-    click.echo(f"  Description:     {space.offset_to_description(calibration)}")
+    click.echo(f"  Description:     {space.calibration_to_description(calibration)}")
+    click.echo("")
+    click.echo("  Region parameters:")
+    click.echo(f"    Timing:   cruise={calibration.timing_cruise_deg:+.2f} deg, "
+               f"highload={calibration.timing_highload_deg:+.2f} deg")
+    click.echo(f"    Fuel:     cruise={calibration.fuel_cruise_scalar:.4f}x, "
+               f"highload={calibration.fuel_highload_scalar:.4f}x")
+    click.echo(f"    Throttle: cruise={calibration.throttle_cruise_pct:+.1f}%, "
+               f"highload={calibration.throttle_highload_pct:+.1f}%")
+    click.echo(f"    Boost:    cruise={calibration.boost_cruise_psi:+.2f} PSI, "
+               f"highload={calibration.boost_highload_psi:+.2f} PSI")
     click.echo("")
 
     # Validate
-    is_valid, violations = space.validate_offset(calibration)
+    is_valid, violations = space.validate_calibration(calibration)
     if not is_valid:
-        click.echo("  ⚠️  Validation warnings:", err=True)
+        click.echo("  Validation warnings:", err=True)
         for v in violations:
             click.echo(f"     - {v}", err=True)
 
@@ -344,6 +354,7 @@ def suggest(output: Optional[str], json_output: Optional[str]):
     click.echo("Next steps:")
     click.echo(f"  1. Open TunerPro RT with the .bin file and MEV17.2 XDF loaded")
     click.echo(f"  2. Follow instructions in: {report_path}")
+    click.echo(f"     (Region-aware: different offsets for cruise vs. high-load cells)")
     click.echo(f"  3. Flash modified .bin via RGen2 Quickflash")
     click.echo(f"  4. Drive test route with OBD logger running")
     click.echo(
@@ -398,6 +409,10 @@ def report(run_id: str, trial_index: int):
         best_cal, best_metrics = best
         click.echo(f"\n  Best so far: MPG={best_metrics.get('route_avg_mpg', '?'):.2f}")
         click.echo(f"  Best cal:    {best_cal}")
+        click.echo(f"    Timing:   cruise={best_cal.timing_cruise_deg:+.2f} deg, "
+                   f"highload={best_cal.timing_highload_deg:+.2f} deg")
+        click.echo(f"    Fuel:     cruise={best_cal.fuel_cruise_scalar:.4f}x, "
+                   f"highload={best_cal.fuel_highload_scalar:.4f}x")
 
 
 # ---- status -------------------------------------------------------------

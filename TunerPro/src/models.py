@@ -15,13 +15,19 @@ from typing import List, Optional, Dict, Any
 
 
 # ---------------------------------------------------------------------------
-# CalibrationOffset
+# CalibrationOffset (LEGACY — kept for backward compatibility)
 # ---------------------------------------------------------------------------
 
 @dataclass
 class CalibrationOffset:
     """
-    The 4 tunable ECU parameters expressed as offsets from OEM baseline.
+    LEGACY: The original 4 global ECU parameter offsets.
+
+    Superseded by RegionCalibration which splits each parameter into
+    cruise and high-load regions for safer, more effective tuning.
+
+    Kept for backward compatibility with existing experiment_state.json files
+    and the data ingestion pipeline.
 
     These offsets correspond to changes applied to specific Bosch MEV17.2 maps:
       - timing_offset_deg  → KFZWOP / KFZW  (base ignition timing tables)
@@ -108,6 +114,161 @@ class CalibrationOffset:
             f"fuel_scalar={self.fuel_scalar:.3f}, "
             f"throttle={self.throttle_response_pct:+.1f}%, "
             f"boost={self.boost_offset_psi:+.2f}psi"
+            f")"
+        )
+
+
+# ---------------------------------------------------------------------------
+# RegionCalibration
+# ---------------------------------------------------------------------------
+
+@dataclass
+class RegionCalibration:
+    """
+    Region-aware ECU calibration with separate cruise and high-load parameters.
+
+    Splits each tunable map into two regions based on RPM and Load:
+      - Cruise:    RPM ≤ 3500 AND Load ≤ 60%  (fuel economy focus)
+      - High-load: RPM > 3500 OR Load > 60%   (safety focus, tighter bounds)
+
+    This gives 8 parameters (2 per map) instead of the legacy 4 global offsets.
+    High-load regions have tighter bounds to prevent knock and over-temp.
+
+    Maps:
+      - timing (KFZWOP/KFZW): ignition advance in degrees BTDC
+      - fuel (LAMFA): lambda target multiplier
+      - throttle (KFMIRL): part-throttle load request scaling
+      - boost (LDRXN): maximum boost limit reduction in PSI
+    """
+
+    # Ignition timing offsets (degrees BTDC)
+    timing_cruise_deg: float = 0.0       # Range: -3.0 to +3.0
+    timing_highload_deg: float = 0.0     # Range: -1.0 to +1.0 (tighter!)
+
+    # Lambda target multipliers
+    fuel_cruise_scalar: float = 1.0      # Range: 0.95 to 1.05
+    fuel_highload_scalar: float = 1.0    # Range: 0.98 to 1.02 (tighter!)
+
+    # Throttle response scaling (%)
+    throttle_cruise_pct: float = 0.0     # Range: -10.0 to +10.0
+    throttle_highload_pct: float = 0.0   # Range: -5.0 to +5.0 (tighter!)
+
+    # Boost limit reduction (PSI, must be ≤ 0)
+    boost_cruise_psi: float = 0.0        # Range: -1.0 to 0.0
+    boost_highload_psi: float = 0.0      # Range: -0.5 to 0.0 (tighter!)
+
+    # Optional label for human reference
+    label: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "RegionCalibration":
+        # Handle both new (region-aware) and legacy (global offset) formats
+        if "timing_cruise_deg" in d:
+            # New format
+            return cls(
+                timing_cruise_deg=d.get("timing_cruise_deg", 0.0),
+                timing_highload_deg=d.get("timing_highload_deg", 0.0),
+                fuel_cruise_scalar=d.get("fuel_cruise_scalar", 1.0),
+                fuel_highload_scalar=d.get("fuel_highload_scalar", 1.0),
+                throttle_cruise_pct=d.get("throttle_cruise_pct", 0.0),
+                throttle_highload_pct=d.get("throttle_highload_pct", 0.0),
+                boost_cruise_psi=d.get("boost_cruise_psi", 0.0),
+                boost_highload_psi=d.get("boost_highload_psi", 0.0),
+                label=d.get("label"),
+            )
+        else:
+            # Legacy CalibrationOffset format — convert to region calibration
+            # by applying the global offset to both regions
+            timing = d.get("timing_offset_deg", 0.0)
+            fuel = d.get("fuel_scalar", 1.0)
+            throttle = d.get("throttle_response_pct", 0.0)
+            boost = d.get("boost_offset_psi", 0.0)
+            return cls(
+                timing_cruise_deg=timing,
+                timing_highload_deg=max(-1.0, min(1.0, timing)),
+                fuel_cruise_scalar=fuel,
+                fuel_highload_scalar=max(0.98, min(1.02, fuel)),
+                throttle_cruise_pct=throttle,
+                throttle_highload_pct=max(-5.0, min(5.0, throttle)),
+                boost_cruise_psi=boost,
+                boost_highload_psi=max(-0.5, min(0.0, boost)),
+                label=d.get("label"),
+            )
+
+    @classmethod
+    def oem_baseline(cls) -> "RegionCalibration":
+        """Return the stock / OEM calibration (all zeros)."""
+        return cls(label="OEM Baseline")
+
+    def is_oem(self, tol: float = 1e-6) -> bool:
+        """Return True if all parameters are at OEM values."""
+        return (
+            abs(self.timing_cruise_deg) < tol
+            and abs(self.timing_highload_deg) < tol
+            and abs(self.fuel_cruise_scalar - 1.0) < tol
+            and abs(self.fuel_highload_scalar - 1.0) < tol
+            and abs(self.throttle_cruise_pct) < tol
+            and abs(self.throttle_highload_pct) < tol
+            and abs(self.boost_cruise_psi) < tol
+            and abs(self.boost_highload_psi) < tol
+        )
+
+    def to_ax_parameters(self) -> Dict[str, float]:
+        """Return dict suitable for feeding into Ax AxClient."""
+        return {
+            "timing_cruise_deg": self.timing_cruise_deg,
+            "timing_highload_deg": self.timing_highload_deg,
+            "fuel_cruise_scalar": self.fuel_cruise_scalar,
+            "fuel_highload_scalar": self.fuel_highload_scalar,
+            "throttle_cruise_pct": self.throttle_cruise_pct,
+            "throttle_highload_pct": self.throttle_highload_pct,
+            "boost_cruise_psi": self.boost_cruise_psi,
+            "boost_highload_psi": self.boost_highload_psi,
+        }
+
+    @classmethod
+    def from_ax_parameters(cls, params: Dict[str, float], label: Optional[str] = None) -> "RegionCalibration":
+        return cls(
+            timing_cruise_deg=params["timing_cruise_deg"],
+            timing_highload_deg=params["timing_highload_deg"],
+            fuel_cruise_scalar=params["fuel_cruise_scalar"],
+            fuel_highload_scalar=params["fuel_highload_scalar"],
+            throttle_cruise_pct=params["throttle_cruise_pct"],
+            throttle_highload_pct=params["throttle_highload_pct"],
+            boost_cruise_psi=params["boost_cruise_psi"],
+            boost_highload_psi=params["boost_highload_psi"],
+            label=label,
+        )
+
+    def to_legacy_offset(self) -> CalibrationOffset:
+        """
+        Convert to legacy CalibrationOffset by averaging cruise and high-load values.
+
+        Useful for backward compatibility with modules that still expect
+        the old 4-parameter format (e.g., data ingestion, experiment state).
+        """
+        return CalibrationOffset(
+            timing_offset_deg=(self.timing_cruise_deg + self.timing_highload_deg) / 2.0,
+            fuel_scalar=(self.fuel_cruise_scalar + self.fuel_highload_scalar) / 2.0,
+            throttle_response_pct=(self.throttle_cruise_pct + self.throttle_highload_pct) / 2.0,
+            boost_offset_psi=(self.boost_cruise_psi + self.boost_highload_psi) / 2.0,
+            label=self.label,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"RegionCalibration("
+            f"timing_cruise={self.timing_cruise_deg:+.2f}°, "
+            f"timing_highload={self.timing_highload_deg:+.2f}°, "
+            f"fuel_cruise={self.fuel_cruise_scalar:.3f}, "
+            f"fuel_highload={self.fuel_highload_scalar:.3f}, "
+            f"throttle_cruise={self.throttle_cruise_pct:+.1f}%, "
+            f"throttle_highload={self.throttle_highload_pct:+.1f}%, "
+            f"boost_cruise={self.boost_cruise_psi:+.2f}psi, "
+            f"boost_highload={self.boost_highload_psi:+.2f}psi"
             f")"
         )
 

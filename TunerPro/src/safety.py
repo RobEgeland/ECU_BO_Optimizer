@@ -21,7 +21,7 @@ from typing import Dict, List, Optional, Tuple
 
 import yaml
 
-from .models import CalibrationOffset, RunResult
+from .models import CalibrationOffset, RegionCalibration, RunResult
 
 logger = logging.getLogger(__name__)
 
@@ -57,10 +57,14 @@ DEFAULT_ROLLBACK_LIMITS: Dict = {
 }
 
 DEFAULT_PARAMETER_BOUNDS: Dict = {
-    "timing_offset_deg": {"min": -3.0, "max": 3.0},
-    "fuel_scalar": {"min": 0.95, "max": 1.05},
-    "throttle_response_pct": {"min": -10.0, "max": 10.0},
-    "boost_offset_psi": {"min": -1.0, "max": 0.0},
+    "timing_cruise_deg": {"min": -3.0, "max": 3.0},
+    "timing_highload_deg": {"min": -1.0, "max": 1.0},
+    "fuel_cruise_scalar": {"min": 0.95, "max": 1.05},
+    "fuel_highload_scalar": {"min": 0.98, "max": 1.02},
+    "throttle_cruise_pct": {"min": -10.0, "max": 10.0},
+    "throttle_highload_pct": {"min": -5.0, "max": 5.0},
+    "boost_cruise_psi": {"min": -1.0, "max": 0.0},
+    "boost_highload_psi": {"min": -0.5, "max": 0.0},
 }
 
 
@@ -131,30 +135,99 @@ class SafetyValidator:
     # ---- Pre-flash validation -----------------------------------------------
 
     def validate_pre_flash(
-        self, offset: CalibrationOffset
+        self, offset
     ) -> Tuple[bool, List[str]]:
         """
         Check a proposed calibration before flashing to ECU.
 
+        Supports both RegionCalibration (8D) and legacy CalibrationOffset (4D).
+
         Validates:
           1. All parameters within allowed bounds
           2. No forbidden parameter combinations
-          3. Combination doesn't imply safety violations
+          3. High-load region has stricter validation
 
         Args:
-            offset: Proposed CalibrationOffset.
+            offset: Proposed RegionCalibration or CalibrationOffset.
 
         Returns:
             (is_safe, list_of_violation_messages)
         """
+        if isinstance(offset, RegionCalibration):
+            return self._validate_pre_flash_region(offset)
+        return self._validate_pre_flash_legacy(offset)
+
+    def _validate_pre_flash_region(
+        self, cal: RegionCalibration
+    ) -> Tuple[bool, List[str]]:
+        """Validate a region-aware calibration (8D)."""
         violations: List[str] = []
 
         # Check parameter bounds
-        params = offset.to_ax_parameters()
+        params = cal.to_ax_parameters()
         for name, value in params.items():
             if name in self._bounds:
                 lo = self._bounds[name]["min"]
                 hi = self._bounds[name]["max"]
+                if value < lo - 1e-9:
+                    violations.append(
+                        f"PARAM_VIOLATION: {name}={value:.4f} below minimum {lo}"
+                    )
+                elif value > hi + 1e-9:
+                    violations.append(
+                        f"PARAM_VIOLATION: {name}={value:.4f} exceeds maximum {hi}"
+                    )
+
+        # High-load forbidden combinations
+        if cal.timing_highload_deg > 0.5 and cal.fuel_highload_scalar > 1.01:
+            violations.append(
+                "FORBIDDEN_COMBO: timing_highload_deg > 0.5 AND fuel_highload_scalar > 1.01 "
+                "(lean + advance at high load = knock risk)"
+            )
+
+        if cal.boost_highload_psi > -0.2 and cal.timing_highload_deg > 0.8:
+            violations.append(
+                "FORBIDDEN_COMBO: boost_highload_psi > -0.2 AND timing_highload_deg > 0.8 "
+                "(high boost + advance at high load)"
+            )
+
+        # Boost must be <= 0 (economy mode only)
+        if cal.boost_cruise_psi > 0.0:
+            violations.append(
+                f"PARAM_VIOLATION: boost_cruise_psi={cal.boost_cruise_psi:.2f} > 0.0 "
+                "(must be <= 0, economy-mode only)"
+            )
+        if cal.boost_highload_psi > 0.0:
+            violations.append(
+                f"PARAM_VIOLATION: boost_highload_psi={cal.boost_highload_psi:.2f} > 0.0 "
+                "(must be <= 0, economy-mode only)"
+            )
+
+        is_safe = len(violations) == 0
+        if not is_safe:
+            logger.warning(f"Pre-flash validation FAILED: {violations}")
+        else:
+            logger.info("Pre-flash validation passed.")
+        return is_safe, violations
+
+    def _validate_pre_flash_legacy(
+        self, offset: CalibrationOffset
+    ) -> Tuple[bool, List[str]]:
+        """Validate a legacy 4D calibration offset."""
+        violations: List[str] = []
+
+        # Legacy bounds check — use the legacy subset of bounds if available
+        legacy_bounds = {
+            "timing_offset_deg": {"min": -3.0, "max": 3.0},
+            "fuel_scalar": {"min": 0.95, "max": 1.05},
+            "throttle_response_pct": {"min": -10.0, "max": 10.0},
+            "boost_offset_psi": {"min": -1.0, "max": 0.0},
+        }
+        params = offset.to_ax_parameters()
+        for name, value in params.items():
+            if name in legacy_bounds:
+                lo = legacy_bounds[name]["min"]
+                hi = legacy_bounds[name]["max"]
                 if value < lo - 1e-9:
                     violations.append(
                         f"PARAM_VIOLATION: {name}={value:.4f} below minimum {lo}"
@@ -181,7 +254,7 @@ class SafetyValidator:
         if offset.boost_offset_psi > 0.0:
             violations.append(
                 f"PARAM_VIOLATION: boost_offset_psi={offset.boost_offset_psi:.2f} > 0.0 "
-                "(must be ≤ 0, economy-mode only)"
+                "(must be <= 0, economy-mode only)"
             )
 
         is_safe = len(violations) == 0

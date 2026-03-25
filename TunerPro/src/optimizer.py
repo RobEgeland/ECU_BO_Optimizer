@@ -21,7 +21,7 @@ import warnings
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 
-from .models import CalibrationOffset, RunResult
+from .models import CalibrationOffset, RegionCalibration, RunResult
 
 logger = logging.getLogger(__name__)
 
@@ -43,27 +43,51 @@ except ImportError:
 
 PARAMETER_DEFINITIONS = [
     {
-        "name": "timing_offset_deg",
+        "name": "timing_cruise_deg",
         "type": "range",
         "bounds": [-3.0, 3.0],
         "value_type": "float",
     },
     {
-        "name": "fuel_scalar",
+        "name": "timing_highload_deg",
+        "type": "range",
+        "bounds": [-1.0, 1.0],
+        "value_type": "float",
+    },
+    {
+        "name": "fuel_cruise_scalar",
         "type": "range",
         "bounds": [0.95, 1.05],
         "value_type": "float",
     },
     {
-        "name": "throttle_response_pct",
+        "name": "fuel_highload_scalar",
+        "type": "range",
+        "bounds": [0.98, 1.02],
+        "value_type": "float",
+    },
+    {
+        "name": "throttle_cruise_pct",
         "type": "range",
         "bounds": [-10.0, 10.0],
         "value_type": "float",
     },
     {
-        "name": "boost_offset_psi",
+        "name": "throttle_highload_pct",
+        "type": "range",
+        "bounds": [-5.0, 5.0],
+        "value_type": "float",
+    },
+    {
+        "name": "boost_cruise_psi",
         "type": "range",
         "bounds": [-1.0, 0.0],
+        "value_type": "float",
+    },
+    {
+        "name": "boost_highload_psi",
+        "type": "range",
+        "bounds": [-0.5, 0.0],
         "value_type": "float",
     },
 ]
@@ -150,9 +174,12 @@ class ECUBayesianOptimizer:
 
     # ---- Trial suggestion ------------------------------------------------
 
-    def suggest_next_calibration(self) -> Tuple[int, CalibrationOffset]:
+    def suggest_next_calibration(self) -> Tuple[int, RegionCalibration]:
         """
         Ask Ax for the next calibration to try.
+
+        Returns:
+            (trial_index, RegionCalibration) with 8 region-aware parameters.
         """
         if not _AX_AVAILABLE or self._ax_client is None:
             return self._suggest_fallback()
@@ -162,7 +189,7 @@ class ECUBayesianOptimizer:
             # Ax returns (trial_index, params) in your version
             trial_index, params = self._ax_client.get_next_trial()
 
-        cal = CalibrationOffset.from_ax_parameters(
+        cal = RegionCalibration.from_ax_parameters(
             params, label=f"trial_{trial_index}"
         )
 
@@ -174,20 +201,24 @@ class ECUBayesianOptimizer:
 
 
 
-    def _suggest_fallback(self) -> Tuple[int, CalibrationOffset]:
-        """Fallback Sobol suggestion when Ax is not available."""
+    def _suggest_fallback(self) -> Tuple[int, RegionCalibration]:
+        """Fallback Sobol suggestion when Ax is not available (8D)."""
         import numpy as np
         rng = np.random.default_rng(self._n_trials)
         params = {
-            "timing_offset_deg": float(rng.uniform(-3.0, 3.0)),
-            "fuel_scalar": float(rng.uniform(0.95, 1.05)),
-            "throttle_response_pct": float(rng.uniform(-10.0, 10.0)),
-            "boost_offset_psi": float(rng.uniform(-1.0, 0.0)),
+            "timing_cruise_deg": float(rng.uniform(-3.0, 3.0)),
+            "timing_highload_deg": float(rng.uniform(-1.0, 1.0)),
+            "fuel_cruise_scalar": float(rng.uniform(0.95, 1.05)),
+            "fuel_highload_scalar": float(rng.uniform(0.98, 1.02)),
+            "throttle_cruise_pct": float(rng.uniform(-10.0, 10.0)),
+            "throttle_highload_pct": float(rng.uniform(-5.0, 5.0)),
+            "boost_cruise_psi": float(rng.uniform(-1.0, 0.0)),
+            "boost_highload_psi": float(rng.uniform(-0.5, 0.0)),
         }
         trial_index = self._n_trials
         self._trial_params[trial_index] = params
         self._n_trials += 1
-        cal = CalibrationOffset.from_ax_parameters(params, label=f"sobol_{trial_index}")
+        cal = RegionCalibration.from_ax_parameters(params, label=f"sobol_{trial_index}")
         logger.warning(f"Fallback Sobol trial {trial_index}: {cal}")
         return trial_index, cal
 
@@ -260,7 +291,7 @@ class ECUBayesianOptimizer:
 
     # ---- Best result queries ---------------------------------------------
 
-    def get_best_calibration(self) -> Optional[Tuple[CalibrationOffset, Dict[str, float]]]:
+    def get_best_calibration(self) -> Optional[Tuple[RegionCalibration, Dict[str, float]]]:
         """
         Return the best feasible calibration found so far.
 
@@ -268,7 +299,7 @@ class ECUBayesianOptimizer:
         constraint satisfaction probability.
 
         Returns:
-            (CalibrationOffset, metrics_dict) or None if no feasible point.
+            (RegionCalibration, metrics_dict) or None if no feasible point.
         """
         if not _AX_AVAILABLE or self._ax_client is None:
             return self._get_best_fallback()
@@ -279,20 +310,20 @@ class ECUBayesianOptimizer:
                 best_params, best_vals = self._ax_client.get_best_parameters()
             if best_params is None:
                 return None
-            cal = CalibrationOffset.from_ax_parameters(best_params, label="best")
+            cal = RegionCalibration.from_ax_parameters(best_params, label="best")
             metrics = best_vals[0] if best_vals else {}
             return cal, metrics
         except Exception as e:
             logger.warning(f"Ax get_best_parameters failed: {e}. Using local fallback.")
             return self._get_best_fallback()
 
-    def _get_best_fallback(self) -> Optional[Tuple[CalibrationOffset, Dict[str, float]]]:
+    def _get_best_fallback(self) -> Optional[Tuple[RegionCalibration, Dict[str, float]]]:
         """Find best run from local history when Ax is unavailable."""
         safe_trials = [t for t in self._trial_history if t["safety_passed"]]
         if not safe_trials:
             return None
         best = max(safe_trials, key=lambda t: t["metrics"].get("route_avg_mpg", 0.0))
-        cal = CalibrationOffset.from_ax_parameters(best["calibration"], label="best_local")
+        cal = RegionCalibration.from_ax_parameters(best["calibration"], label="best_local")
         return cal, best["metrics"]
 
     # ---- Optimization trace ---------------------------------------------
