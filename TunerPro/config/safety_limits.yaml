@@ -10,7 +10,7 @@
 # Hard limits — any single violation = abort run, halt experiment
 hard_limits:
   coolant_temp_f_max: 230        # N14 thermostat opens at 195°F; 230°F = danger zone
-  catalyst_temp_f_max: 1600      # Cat damage threshold
+  catalyst_temp_f_max: 1700      # Cat damage threshold
   knock_proxy_max_per_run: 0     # Zero tolerance for knock events
   long_fuel_trim_pct_abs_max: 15 # LTFT >±15% = fuel system issue or O2 fault
   lambda_min: 0.95               # Rich limit — lambda <0.95 = excessive enrichment

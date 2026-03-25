@@ -1,0 +1,9 @@
+{
+  "experiment_name": "Sim_Test",
+  "n_initial_samples": 4,
+  "max_iterations": 20,
+  "n_trials": 0,
+  "trial_params": {},
+  "trial_history": [],
+  "ax_experiment_json": null
+}

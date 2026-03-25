@@ -153,31 +153,26 @@ class ECUBayesianOptimizer:
     def suggest_next_calibration(self) -> Tuple[int, CalibrationOffset]:
         """
         Ask Ax for the next calibration to try.
-
-        During the first `n_initial_samples` trials, Ax uses Sobol quasi-random
-        sequences for space-filling initialization. After that, it switches to
-        GP-based acquisition (qLogNEI or qEI with constraints).
-
-        Returns:
-            (trial_index, CalibrationOffset) tuple.
-            trial_index is needed for `report_run_result()`.
         """
         if not _AX_AVAILABLE or self._ax_client is None:
             return self._suggest_fallback()
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            params, trial_meta = self._ax_client.get_next_trial()
+            # Ax returns (trial_index, params) in your version
+            trial_index, params = self._ax_client.get_next_trial()
 
-        trial_index = trial_meta.index
         cal = CalibrationOffset.from_ax_parameters(
             params, label=f"trial_{trial_index}"
         )
+
         self._trial_params[trial_index] = params
         self._n_trials += 1
 
         logger.info(f"Suggested trial {trial_index}: {cal}")
         return trial_index, cal
+
+
 
     def _suggest_fallback(self) -> Tuple[int, CalibrationOffset]:
         """Fallback Sobol suggestion when Ax is not available."""

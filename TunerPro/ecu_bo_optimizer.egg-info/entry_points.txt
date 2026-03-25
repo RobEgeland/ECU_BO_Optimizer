@@ -1,0 +1,2 @@
+[console_scripts]
+ecu-bo = src.cli:main
