@@ -50,14 +50,20 @@ This system automates the search for fuel-efficient ECU calibrations on the Mini
   → run_XXX.csv          + flash via OBD)
 ```
 
-### Calibration Parameters (4D search space)
+### Calibration Parameters (2D search space)
 
-| Parameter | Range | Maps Modified | Effect |
-|-----------|-------|---------------|--------|
-| `timing_offset_deg` | −3° to +3° | KFZWOP, KFZW | Advance/retard ignition across all RPM/load cells |
-| `fuel_scalar` | 0.95 to 1.05 | LAMFA | Lean/richen lambda target (1.0 = OEM) |
-| `throttle_response_pct` | −10% to +10% | KFMIRL | Part-throttle load request scaling |
-| `boost_offset_psi` | −1.0 to 0.0 PSI | LDRXN | Reduce max boost ceiling (economy mode) |
+Only the KFZW ignition timing map is optimized. Lambda (LAMFA), throttle (KFMIRL),
+and boost (LDRXN) maps are left at OEM values.
+
+Region boundary validated against OBD logs from 5 city runs — ~97% of drive time
+falls in the cruise zone (RPM ≤ 3000, load ≤ 0.80% rl).
+
+| Parameter | Range | Map | Region |
+|-----------|-------|-----|--------|
+| `timing_cruise_deg` | −3° to +3° | KFZW | RPM ≤ 3000 AND load ≤ 0.80% rl (rows 1–9, cols 1–6) |
+| `timing_highload_deg` | −1° to +1° | KFZW | RPM > 3000 OR load > 0.80% rl (rows 10–12, cols 7–12) |
+
+The high-load region has tighter bounds (±1°) because knock risk increases with RPM and boost.
 
 ### Safety Constraints
 
@@ -106,11 +112,11 @@ TunerPro RT is a free, community-supported ECU binary editor for Windows.
 3. Load the XDF: In TunerPro, go to `XDF → Select XDF` and point to your `.xdf` file
 4. Open your stock .bin: `File → Open Bin` and load the ROM read from your ECU via RGen2
 
-**Important**: The XDF must define at minimum these Bosch Funktionsrahmen maps:
-- `KFZWOP` / `KFZW` (ignition timing)
-- `LAMFA` (lambda target)
-- `KFMIRL` / `KFMIOP` (load/torque request)
-- `LDRXN` (boost limit)
+**Important**: The XDF must define at minimum:
+- `KFZW` (ignition timing — the only map the optimizer touches)
+
+Lambda, throttle, and boost maps are left at OEM so you do not need XDF definitions
+for LAMFA, KFMIRL, or LDRXN (though having them for inspection is still useful).
 
 ### 3. Initialize Experiment
 
@@ -151,7 +157,7 @@ ecu-bo suggest
 
 Output example:
 ```
-Suggested trial 0: CalibrationOffset(timing=+1.50°, fuel_scalar=1.020, throttle=+3.0%, boost=-0.40psi)
+Suggested trial 0: RegionCalibration(timing_cruise=+1.50°, timing_highload=+0.50°)
 
 Calibration instructions saved: experiments/calibrations/trial_0.md
 Calibration JSON saved:         experiments/calibrations/trial_0.json
@@ -159,20 +165,35 @@ Calibration JSON saved:         experiments/calibrations/trial_0.json
 
 ### 6. Apply Calibration in TunerPro RT
 
-Open `experiments/calibrations/trial_0.md` — it contains step-by-step TunerPro RT instructions:
+Open `experiments/calibrations/trial_0.md` — it contains step-by-step TunerPro RT instructions for the KFZW map only:
 
 ```
-### 1. Ignition Timing — KFZWOP / KFZW
-Offset: +1.50 degrees
-Action: ADD 1.50° to ALL cells in both KFZWOP and KFZW.
+### KFZW — Ignition Timing Advance
+
+#### Step 1: Cruise Region (rows 1-9, columns 1-6)
+Offset: +1.50 deg  |  Cells: RPM 500-3000 x load 0.28-0.80% rl
 
 TunerPro RT steps:
-1. Open .bin file in TunerPro RT with the MEV17.2 XDF loaded
-2. In the parameter tree, navigate to KFZWOP
-3. Select all cells (Ctrl+A)
-4. Right-click → Add to selection → enter +1.50
+1. Open .bin in TunerPro RT with MINI_N14_MEV172.xdf loaded
+2. Click the KFZW table (Ignition → KFZW - Ignition Timing Advance)
+3. Click cell at RPM=500, load=0.28 (top-left); Shift-click RPM=3000, load=0.80
+4. Right-click → Offset Selected Cells → enter +1.5000
+5. Verify no cell exceeds 38 deg BTDC
+
+#### Step 2: High-Load Region (rows 10-12 and/or columns 7-12)
+Offset: +0.50 deg  |  RPM > 3000 OR load > 0.80% rl
 ...
 ```
+
+**Alternative — skip the manual steps entirely** using the binary patcher:
+```bash
+python -c "
+from src.kfzw_patcher import patch_bin
+patch_bin('OEM_backup.bin', 'trial_0.bin',
+          timing_cruise_deg=1.5, timing_highload_deg=0.5)
+"
+```
+Then flash `trial_0.bin` directly with RGen2. The patcher applies identical offsets, includes a safety clamp at [-10, 38] deg BTDC, and can be verified with `verify_patch()`.
 
 Flash the modified .bin via RGen2, then drive and ingest:
 
@@ -445,11 +466,12 @@ ecu-bo-optimizer/
 ├── src/
 │   ├── __init__.py
 │   ├── cli.py                    # Click CLI entry point
-│   ├── models.py                 # CalibrationOffset, RunResult, ExperimentState
+│   ├── models.py                 # RegionCalibration (2D timing), RunResult, ExperimentState
 │   ├── data_ingestion.py         # OBD CSV parser → RunResult
 │   ├── mpg_calculator.py         # MAF-based MPG formula
-│   ├── optimizer.py              # Ax/BoTorch BO engine
-│   ├── calibration.py            # CalibrationSpace + TunerPro RT report generator
+│   ├── optimizer.py              # Ax/BoTorch BO engine (2D KFZW parameter space)
+│   ├── calibration.py            # CalibrationSpace + TunerPro RT report generator (KFZW only)
+│   ├── kfzw_patcher.py           # Binary ROM patcher (XDF addr 0x37824, 12x12 16-bit LE)
 │   ├── safety.py                 # SafetyValidator (pre-flash + post-run)
 │   ├── experiment.py             # ExperimentManager (ABAB state machine)
 │   └── dashboard.py              # Matplotlib visualization
@@ -478,7 +500,7 @@ Yes. The optimizer falls back to Sobol random sampling when Ax is not available.
 
 **Q: Do I need a GPU?**
 
-No. CPU-only PyTorch is fine for this 4D problem. GP fitting on 20-30 observations takes <1 second on CPU.
+No. CPU-only PyTorch is fine for this 2D problem. GP fitting on 20-30 observations takes <1 second on CPU.
 
 **Q: How do I handle different weather conditions between runs?**
 
@@ -494,7 +516,7 @@ The run is still stored in the experiment, but marked `safety_passed=False`. It 
 
 **Q: Can this modify binary ROM files automatically?**
 
-**No** — and this is intentional for Phase 1 safety. The system generates human-readable TunerPro RT instructions. Binary modification is out-of-scope for Phase 1. Manual review by the user before every flash is required.
+**Yes, via `kfzw_patcher.py`** — but the manual TunerPro RT instructions are the primary Phase 1 workflow and are always generated first. The binary patcher (`src/kfzw_patcher.py`) uses the KFZW map address from the XDF (0x37824) to apply offsets directly to the .bin without opening TunerPro. It includes a safety clamp ([-10, 38] deg BTDC), a `verify_patch()` diff function, and a `print_kfzw_table()` for visual inspection. Either way, manual review before flashing is strongly recommended.
 
 **Q: Why TunerPro RT instead of WinOLS?**
 
