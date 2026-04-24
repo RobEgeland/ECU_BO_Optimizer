@@ -306,15 +306,9 @@ def suggest(output: Optional[str], json_output: Optional[str]):
     click.echo(f"  Calibration:     {calibration}")
     click.echo(f"  Description:     {space.calibration_to_description(calibration)}")
     click.echo("")
-    click.echo("  Region parameters:")
-    click.echo(f"    Timing:   cruise={calibration.timing_cruise_deg:+.2f} deg, "
-               f"highload={calibration.timing_highload_deg:+.2f} deg")
-    click.echo(f"    Fuel:     cruise={calibration.fuel_cruise_scalar:.4f}x, "
-               f"highload={calibration.fuel_highload_scalar:.4f}x")
-    click.echo(f"    Throttle: cruise={calibration.throttle_cruise_pct:+.1f}%, "
-               f"highload={calibration.throttle_highload_pct:+.1f}%")
-    click.echo(f"    Boost:    cruise={calibration.boost_cruise_psi:+.2f} PSI, "
-               f"highload={calibration.boost_highload_psi:+.2f} PSI")
+    click.echo("  KFZW timing offsets:")
+    click.echo(f"    Cruise    (RPM<=3000, load<=0.80% rl): {calibration.timing_cruise_deg:+.2f} deg")
+    click.echo(f"    High-load (RPM>3000  OR  load>0.80% rl): {calibration.timing_highload_deg:+.2f} deg")
     click.echo("")
 
     # Validate
@@ -409,10 +403,8 @@ def report(run_id: str, trial_index: int):
         best_cal, best_metrics = best
         click.echo(f"\n  Best so far: MPG={best_metrics.get('route_avg_mpg', '?'):.2f}")
         click.echo(f"  Best cal:    {best_cal}")
-        click.echo(f"    Timing:   cruise={best_cal.timing_cruise_deg:+.2f} deg, "
-                   f"highload={best_cal.timing_highload_deg:+.2f} deg")
-        click.echo(f"    Fuel:     cruise={best_cal.fuel_cruise_scalar:.4f}x, "
-                   f"highload={best_cal.fuel_highload_scalar:.4f}x")
+        click.echo(f"    Cruise    (RPM<=3000, load<=0.80% rl): {best_cal.timing_cruise_deg:+.2f} deg")
+        click.echo(f"    High-load (RPM>3000  OR  load>0.80% rl): {best_cal.timing_highload_deg:+.2f} deg")
 
 
 # ---- status -------------------------------------------------------------

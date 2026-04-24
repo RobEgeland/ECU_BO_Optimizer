@@ -56,15 +56,11 @@ DEFAULT_ROLLBACK_LIMITS: Dict = {
     "consecutive_fails": 2,
 }
 
+# Only KFZW timing params are validated pre-flash. Lambda, throttle, and
+# boost maps are left at OEM — no bounds needed for those.
 DEFAULT_PARAMETER_BOUNDS: Dict = {
     "timing_cruise_deg": {"min": -3.0, "max": 3.0},
     "timing_highload_deg": {"min": -1.0, "max": 1.0},
-    "fuel_cruise_scalar": {"min": 0.95, "max": 1.05},
-    "fuel_highload_scalar": {"min": 0.98, "max": 1.02},
-    "throttle_cruise_pct": {"min": -10.0, "max": 10.0},
-    "throttle_highload_pct": {"min": -5.0, "max": 5.0},
-    "boost_cruise_psi": {"min": -1.0, "max": 0.0},
-    "boost_highload_psi": {"min": -0.5, "max": 0.0},
 }
 
 
@@ -178,29 +174,10 @@ class SafetyValidator:
                         f"PARAM_VIOLATION: {name}={value:.4f} exceeds maximum {hi}"
                     )
 
-        # High-load forbidden combinations
-        if cal.timing_highload_deg > 0.5 and cal.fuel_highload_scalar > 1.01:
+        # High-load timing is tighter — knock risk increases with boost
+        if cal.timing_highload_deg > 1.0:
             violations.append(
-                "FORBIDDEN_COMBO: timing_highload_deg > 0.5 AND fuel_highload_scalar > 1.01 "
-                "(lean + advance at high load = knock risk)"
-            )
-
-        if cal.boost_highload_psi > -0.2 and cal.timing_highload_deg > 0.8:
-            violations.append(
-                "FORBIDDEN_COMBO: boost_highload_psi > -0.2 AND timing_highload_deg > 0.8 "
-                "(high boost + advance at high load)"
-            )
-
-        # Boost must be <= 0 (economy mode only)
-        if cal.boost_cruise_psi > 0.0:
-            violations.append(
-                f"PARAM_VIOLATION: boost_cruise_psi={cal.boost_cruise_psi:.2f} > 0.0 "
-                "(must be <= 0, economy-mode only)"
-            )
-        if cal.boost_highload_psi > 0.0:
-            violations.append(
-                f"PARAM_VIOLATION: boost_highload_psi={cal.boost_highload_psi:.2f} > 0.0 "
-                "(must be <= 0, economy-mode only)"
+                "PARAM_VIOLATION: timing_highload_deg > 1.0 deg at high load — knock risk"
             )
 
         is_safe = len(violations) == 0
