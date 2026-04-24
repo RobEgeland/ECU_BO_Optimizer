@@ -41,6 +41,8 @@ except ImportError:
 
 # ---- Parameter space definition -----------------------------------------
 
+# Only KFZW ignition timing is optimized. Lambda, throttle, and boost maps
+# remain at OEM values. 2D search space validated against city OBD logs.
 PARAMETER_DEFINITIONS = [
     {
         "name": "timing_cruise_deg",
@@ -52,42 +54,6 @@ PARAMETER_DEFINITIONS = [
         "name": "timing_highload_deg",
         "type": "range",
         "bounds": [-1.0, 1.0],
-        "value_type": "float",
-    },
-    {
-        "name": "fuel_cruise_scalar",
-        "type": "range",
-        "bounds": [0.95, 1.05],
-        "value_type": "float",
-    },
-    {
-        "name": "fuel_highload_scalar",
-        "type": "range",
-        "bounds": [0.98, 1.02],
-        "value_type": "float",
-    },
-    {
-        "name": "throttle_cruise_pct",
-        "type": "range",
-        "bounds": [-10.0, 10.0],
-        "value_type": "float",
-    },
-    {
-        "name": "throttle_highload_pct",
-        "type": "range",
-        "bounds": [-5.0, 5.0],
-        "value_type": "float",
-    },
-    {
-        "name": "boost_cruise_psi",
-        "type": "range",
-        "bounds": [-1.0, 0.0],
-        "value_type": "float",
-    },
-    {
-        "name": "boost_highload_psi",
-        "type": "range",
-        "bounds": [-0.5, 0.0],
         "value_type": "float",
     },
 ]
@@ -202,18 +168,12 @@ class ECUBayesianOptimizer:
 
 
     def _suggest_fallback(self) -> Tuple[int, RegionCalibration]:
-        """Fallback Sobol suggestion when Ax is not available (8D)."""
+        """Fallback Sobol suggestion when Ax is not available (2D KFZW timing)."""
         import numpy as np
         rng = np.random.default_rng(self._n_trials)
         params = {
             "timing_cruise_deg": float(rng.uniform(-3.0, 3.0)),
             "timing_highload_deg": float(rng.uniform(-1.0, 1.0)),
-            "fuel_cruise_scalar": float(rng.uniform(0.95, 1.05)),
-            "fuel_highload_scalar": float(rng.uniform(0.98, 1.02)),
-            "throttle_cruise_pct": float(rng.uniform(-10.0, 10.0)),
-            "throttle_highload_pct": float(rng.uniform(-5.0, 5.0)),
-            "boost_cruise_psi": float(rng.uniform(-1.0, 0.0)),
-            "boost_highload_psi": float(rng.uniform(-0.5, 0.0)),
         }
         trial_index = self._n_trials
         self._trial_params[trial_index] = params
